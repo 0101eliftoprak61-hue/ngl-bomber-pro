@@ -1,92 +1,100 @@
-import express from 'express';
-import cors from 'cors';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { dirname } from 'path';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 
 const app = express();
-app.use(cors());
-app.use(express.json());
-app.use(express.static(path.join(__dirname, 'build')));
+const PORT = process.env.PORT || 3000;
 
-app.get('/*', (req, res) => {
-  res.sendFile(path.join(__dirname, 'build', 'index.html'));
-});
+// Render Environment Variables (Ortam Değişkenleri) üzerinden ayarlanabilir değerler
+const TARGET_USERNAME = process.env.TARGET_USERNAME || 'hedef_kullanici_adi';
+const INTERVAL_MS = parseInt(process.env.INTERVAL_MS, 10) || 5000; // Varsayılan: 5 saniyede bir
+const IS_ACTIVE = process.env.IS_ACTIVE !== 'false'; // Varsayılan: true (aktif)
 
-app.post('/api/submit',async (req, res) => {
-  const { username, question, gameSlug, isRandom } = await req.body;
-  const messages = JSON.parse(fs.readFileSync('messages.json', 'utf8'));
-  const GAMESLUGS = ['', 'confession', '3words', '3neverhave', 'tbh', 'shipme', 'yourcrush', 'cancelled', 'dealbreaker']; 
-
-  function deviceid() {
-    const characters = '0123456789abcdef';
-    let deviceId = '';
-    for (let i = 0; i < 10; i++) {
-      const randomIndex = Math.floor(Math.random() * characters.length);
-      deviceId += characters.charAt(randomIndex);
+// Mesaj listesini yükle
+let messages = ["Merhaba!", "Nasılsın?", "Selam!"];
+try {
+    const messagesPath = path.join(__dirname, 'messages.json');
+    if (fs.existsSync(messagesPath)) {
+        const rawData = fs.readFileSync(messagesPath, 'utf8');
+        const parsed = JSON.parse(rawData);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+            messages = parsed;
+        }
     }
-    return deviceId;
-  }
+} catch (err) {
+    console.error('messages.json okunurken hata oluştu, varsayılan mesajlar kullanılacak:', err.message);
+}
 
-  function rand_ip() {
-    let ip = [];
-    for (let i = 0; i < 4; i++) {
-      ip.push(Math.floor(Math.random() * 255));
+// İstatistik takibi
+let stats = {
+    sentCount: 0,
+    errorCount: 0,
+    lastStatus: 'Bekleniyor...',
+    startedAt: new Date().toISOString()
+};
+
+// Tekil gönderim fonksiyonu (Server-Side)
+async function sendAnonymousMessage() {
+    if (!IS_ACTIVE || !TARGET_USERNAME || TARGET_USERNAME === 'hedef_kullanici_adi') {
+        stats.lastStatus = 'Durduruldu veya TARGET_USERNAME ayarlanmadı.';
+        return;
     }
-    return ip.join('.');
-  }
 
-  const headers = {
-      'Content-Type': 'application/json',
-      'Referer': "https://ngl.link/",
-      'Origin': 'https://ngl.link',
-      'x-forwarded-for': rand_ip()
-    };
-    const requestData = {
-      referrer: "https://l.facebook.com/",
-      username: username.toLowerCase(),
-      question: isRandom ? messages[Math.floor(Math.random() * messages.length)] : question,
-      deviceId: "08ad4bb1-1275-4e4e-acd7-69" + deviceid(),
-      gameSlug: gameSlug === 'normal' ? '' : (gameSlug === 'random' ? GAMESLUGS[Math.floor(Math.random() * GAMESLUGS.length)] : gameSlug),
-    };
+    const randomMessage = messages[Math.floor(Math.random() * messages.length)];
+    const deviceId = crypto.randomUUID();
 
     try {
-      fetch("https://ngl.link/api/submit", {
-        method: 'POST',
-        headers: headers,
-        body: JSON.stringify(requestData)
-      }).then((response) => {
-        console.log(response.status)
-        switch(response.status) {
-          case 200:
-            res.status(200).json({ message: 'Success' });
-            break;
-          case 400:
-            res.status(400).json({ message: 'Bad request' });
-            break;
-          case 404:
-            res.status(404).json({ message: 'User not found' });
-            break;
-          case 429:
-            res.status(429).json({ message: 'Exhausted' });
-            break;
-          default:
-            res.status(500).json({ message: 'Failed' });
-            break;
+        const response = await fetch('https://ngl.link/api/submit', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Origin': 'https://ngl.link',
+                'Referer': `https://ngl.link/${TARGET_USERNAME}`
+            },
+            body: new URLSearchParams({
+                username: TARGET_USERNAME,
+                question: randomMessage,
+                deviceId: deviceId,
+                gameSlug: '',
+                referrer: ''
+            })
+        });
+
+        if (response.ok) {
+            stats.sentCount++;
+            stats.lastStatus = `Başarılı (${new Date().toLocaleTimeString()}) - Mesaj: "${randomMessage}"`;
+            console.log(`[+] Gönderildi (${stats.sentCount}): ${TARGET_USERNAME} -> ${randomMessage}`);
+        } else {
+            stats.errorCount++;
+            stats.lastStatus = `Hata Kodu: ${response.status} (${new Date().toLocaleTimeString()})`;
+            console.warn(`[!] Başarısız (${response.status}): Hız sınırına (rate-limit) takılmış olabilir.`);
         }
-      })
-      .catch(error => {
-        res.status(500).json({ message: 'Failed' });
-      });
     } catch (error) {
-      console.log(error.message);
+        stats.errorCount++;
+        stats.lastStatus = `Bağlantı Hatası: ${error.message}`;
+        console.error('[X] İstek hatası:', error.message);
     }
+}
+
+// Kullanıcı arayüzü olmadan durum kontrolü (Render Health Check & UptimeRobot için)
+app.get('/', (req, res) => {
+    res.status(200).json({
+        status: 'running',
+        mode: 'server-side-only',
+        target: TARGET_USERNAME,
+        intervalMs: INTERVAL_MS,
+        stats
+    });
 });
 
-app.listen(5000, () => {
-  console.log('Server is running on port 5000');
+// Sunucuyu başlat ve arka plan döngüsünü tetikle
+app.listen(PORT, () => {
+    console.log(`Sunucu ${PORT} portunda çalışıyor.`);
+    console.log(`Hedef: ${TARGET_USERNAME} | Aralık: ${INTERVAL_MS}ms`);
+    
+    // İlk isteği hemen at ve ardından döngüye al
+    sendAnonymousMessage();
+    setInterval(sendAnonymousMessage, INTERVAL_MS);
 });
